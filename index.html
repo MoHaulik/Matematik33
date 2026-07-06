@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Magic Math — Canvas & AR</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<style>
+  body { background: radial-gradient(ellipse at top, #232336 0%, #141420 70%); touch-action: none; font-family: 'Segoe UI', Tahoma, sans-serif; overflow: hidden; }
+  #paper {
+    background-color: #fcf9f2;
+    background-image: linear-gradient(rgba(0,0,0,.05) 1px, transparent 1px), linear-gradient(90deg, rgba(0,0,0,.05) 1px, transparent 1px);
+    background-size: 20px 20px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.5);
+    position: relative; overflow: hidden; border-radius: 12px;
+  }
+  canvas.drawing-layer { display:block; width:100%; height:100%; cursor:crosshair; transition: all .5s ease; }
+  .vaporize { animation: vaporize-anim .7s forwards cubic-bezier(.4,0,.2,1); pointer-events:none; }
+  @keyframes vaporize-anim {
+    0%   { filter:blur(0);    opacity:1;  transform:scale(1); }
+    100% { filter:blur(12px); opacity:0;  transform:scale(1.05) translateY(-30px); }
+  }
+  #magic-answer {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    font-family:'Caveat',cursive; color:#2c3e50;
+    opacity:0; pointer-events:none; text-align:center;
+  }
+  .materialize { animation: materialize-anim .9s forwards cubic-bezier(.34,1.56,.64,1); }
+  @keyframes materialize-anim {
+    0%   { filter:blur(16px); opacity:0; transform:translate(-50%,-38%) scale(.6); text-shadow:0 0 50px rgba(52,152,219,1); }
+    100% { filter:blur(0);    opacity:1; transform:translate(-50%,-50%) scale(1);  text-shadow:0 0 15px rgba(52,152,219,0); }
+  }
+  #xr-btn {
+    position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%);
+    padding: 14px 32px; border-radius: 9999px;
+    background: rgba(255,255,255,.85); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    color: #1d1d1f; font-weight: 600; font-size: 16px; letter-spacing: -.01em; cursor: pointer; z-index: 100;
+    border: 1px solid rgba(0,0,0,.1); box-shadow: 0 4px 14px rgba(0,0,0,.1);
+    transition: all .25s cubic-bezier(.25,.1,.25,1);
+  }
+  #xr-btn:hover  { transform: translateX(-50%) scale(1.02); background: rgba(255,255,255,1); box-shadow: 0 6px 20px rgba(0,0,0,.15); }
+  #xr-btn:active { transform: translateX(-50%) scale(.96); }
+  #xr-btn:disabled { background: rgba(255,255,255,.5); color: #888; box-shadow: none; cursor: not-allowed; }
+  #xr-hud { display:none; position:fixed; inset:0; pointer-events:none; z-index:999; }
+  #xr-hud.active { display:block; }
+  #xr-status {
+    position:absolute; bottom:8%; left:50%; transform:translateX(-50%);
+    padding:12px 28px; border-radius:9999px; white-space:nowrap;
+    background:rgba(20,20,32,.55); backdrop-filter:blur(12px);
+    border:1px solid rgba(255,255,255,.18); color:#fff; font-size:18px; font-weight:600;
+    text-shadow:0 1px 4px rgba(0,0,0,.6);
+  }
+</style>
+</head>
+<body class="h-screen w-screen flex flex-col items-center justify-center p-4 md:p-8">
+<div id="ui-container" class="w-full max-w-4xl flex justify-between items-end mb-4 px-2 z-10">
+  <div>
+    <h1 class="text-2xl font-bold text-white mb-1">Magic Math Canvas</h1>
+    <p id="status-text" class="text-yellow-300 font-medium text-sm animate-pulse">Warming up the AI Engine...</p>
+  </div>
+  <button id="clear-btn" class="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded-lg backdrop-blur-sm transition-colors border border-white/20 shadow-lg text-sm font-semibold">Clear</button>
+</div>
+<div id="paper" class="w-full max-w-4xl flex-grow max-h-[70vh] z-10">
+  <canvas id="drawing-board" class="drawing-layer"></canvas>
+  <div id="magic-answer"></div>
+</div>
+<button id="xr-btn" disabled>Checking AR…</button>
+<div id="xr-hud"><div id="xr-status">✍️ Write math in the air — finish with = for instant magic</div></div>
+
+<script>
+/* ============================ SHARED: OCR + MATH ============================ */
+window.tesseractWorker = null;
+window.isWorkerReady = false;
+window.calculateMath = function (text) {
+  let s = text.split('=')[0].replace(/[xX×]/g, '*').replace(/÷/g, '/').replace(/[^\d+\-*/().]/g, '');
+  if (s.length >= 3 && /\d[+\-*/]/.test(s)) {
+    try {
+      const a = new Function('return ' + s)();
+      if (isFinite(a) && !isNaN(a)) return Math.round(a * 1000) / 1000;
+    } catch (e) {}
+  }
+  return null;
+};
+(async function initAI() {
+  const status = document.getElementById('status-text');
+  try {
+    document.fonts.load('220px Caveat').catch(() => {});           // pre-warm the answer font
+    window.tesseractWorker = await Tesseract.createWorker('eng');
+    await window.tesseractWorker.setParameters({
+      tessedit_char_whitelist: '0123456789+-*/xX().= ',
+      tessedit_pageseg_mode: Tesseract.PSM.SINGLE_LINE,
+      tessedit_do_invert: '0',
+    });
+    // Pre-warm OCR so the very first real recognition is fast
+    const warm = document.createElement('canvas'); warm.width = 120; warm.height = 60;
+    const wc = warm.getContext('2d'); wc.fillStyle = '#fff'; wc.fillRect(0, 0, 120, 60);
+    wc.fillStyle = '#000'; wc.font = '40px sans-serif'; wc.fillText('1+1', 10, 45);
+    await window.tesseractWorker.recognize(warm);
+    window.isWorkerReady = true;
+    status.innerText = 'Engine Ready! Draw math (e.g. 12 + 8)';
+    status.className = 'text-blue-300 font-medium text-sm';
+  } catch (err) {
+    status.innerText = 'OCR failed to load — check connection.';
+    status.className = 'text-red-400 font-medium text-sm';
+  }
+})();
+
+/* ============================ 2D CANVAS MODE ============================ */
+const canvas = document.getElementById('drawing-board');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+const statusText = document.getElementById('status-text');
+const answerEl = document.getElementById('magic-answer');
+const paperEl = document.getElementById('paper');
+let isDrawing = false, drawTimeout = null, lastX = 0, lastY = 0, job2D = null;
+function applyBrush() { ctx.lineWidth = 6; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#1e293b'; }
+function resizeCanvas() {
+  const rect = paperEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  let keep = null;
+  if (canvas.width > 0 && canvas.height > 0) {
+    keep = document.createElement('canvas');
+    keep.width = canvas.width; keep.height = canvas.height;
+    keep.getContext('2d').drawImage(canvas, 0, 0);
+  }
+  canvas.width = rect.width; canvas.height = rect.height;
+  if (keep) ctx.drawImage(keep, 0, 0);
+  applyBrush();
+}
+window.addEventListener('resize', resizeCanvas);
+canvas.width = Math.max(paperEl.clientWidth, 1);
+canvas.height = Math.max(paperEl.clientHeight, 1);
+applyBrush();
+const getPos = (e) => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+canvas.addEventListener('pointerdown', (e) => {
+  isDrawing = true; job2D = null;
+  const p = getPos(e); lastX = p.x; lastY = p.y;
+  canvas.classList.remove('vaporize');
+  answerEl.classList.remove('materialize'); answerEl.style.opacity = '0';
+  clearTimeout(drawTimeout);
+  statusText.innerText = 'Drawing...';
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!isDrawing) return;
+  e.preventDefault();
+  const p = getPos(e);
+  ctx.beginPath(); ctx.moveTo(lastX, lastY); ctx.lineTo(p.x, p.y); ctx.stroke();
+  lastX = p.x; lastY = p.y;
+});
+function start2DOCR() {
+  if (!window.isWorkerReady) return null;
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const buf = new Uint32Array(img.data.buffer);
+  let minY = canvas.height, maxY = 0, any = false;
+  for (let y = 0; y < canvas.height; y++) for (let x = 0; x < canvas.width; x++)
+    if (buf[y * canvas.width + x] !== 0) { any = true; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+  if (!any) return null;
+  const t = document.createElement('canvas');
+  t.width = canvas.width; t.height = canvas.height;
+  const tc = t.getContext('2d');
+  tc.fillStyle = '#fff'; tc.fillRect(0, 0, t.width, t.height); tc.drawImage(canvas, 0, 0);
+  return { bh: Math.max(maxY - minY, 30), promise: window.tesseractWorker.recognize(t).then(r => r.data.text.trim()).catch(() => '') };
+}
+const endDraw = () => {
+  if (!isDrawing) return;
+  isDrawing = false;
+  clearTimeout(drawTimeout);
+  statusText.innerText = '✨ Reading...';
+  statusText.className = 'text-yellow-300 font-medium text-sm animate-pulse';
+  job2D = start2DOCR();                                 // OCR starts NOW, in parallel with the idle wait
+  drawTimeout = setTimeout(finalize2D, 350);
+};
+canvas.addEventListener('pointerup', endDraw);
+canvas.addEventListener('pointerout', endDraw);
+async function finalize2D() {
+  const j = job2D;
+  if (!j) { statusText.innerText = 'Engine Ready! Draw math (e.g. 12 + 8)'; return; }
+  const text = await j.promise;
+  if (isDrawing || j !== job2D) return;                 // user resumed drawing — discard
+  const answer = window.calculateMath(text);
+  if (answer !== null) {
+    statusText.innerText = 'Presto!';
+    statusText.className = 'text-green-400 font-bold text-sm';
+    canvas.classList.add('vaporize');
+    answerEl.style.fontSize = `${Math.max(40, j.bh * 0.95)}px`;
+    setTimeout(() => ctx.clearRect(0, 0, canvas.width, canvas.height), 600);
+    setTimeout(() => { answerEl.innerText = answer; answerEl.classList.add('materialize'); }, 300);
+  } else {
+    statusText.innerText = `I saw "${text}", but that's not math!`;
+    statusText.className = 'text-orange-400 font-medium text-sm';
+  }
+}
+document.getElementById('clear-btn').addEventListener('click', () => {
+  clearTimeout(drawTimeout); job2D = null;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  canvas.classList.remove('vaporize');
+  answerEl.classList.remove('materialize'); answerEl.style.opacity = '0';
+  statusText.innerText = 'Canvas cleared. Draw a new equation.';
+});
+</script>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.128.0/build/three.module.js';
+
+/* ============================ AUDIO ============================ */
+let ac = null, inkGain, inkFilter;
+function initAudio() {
+  if (ac) return;
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  const len = ac.sampleRate * 2, buf = ac.createBuffer(1, len, ac.sampleRate), d = buf.getChannelData(0);
+  let b0 = 0, b1 = 0, b2 = 0;
+  for (let i = 0; i < len; i++) {
+    const w = Math.random() * 2 - 1;
+    b0 = .997 * b0 + .029 * w; b1 = .985 * b1 + .032 * w; b2 = .95 * b2 + .048 * w;
+    d[i] = (b0 + b1 + b2) * 1.2;
+  }
+  const src = ac.createBufferSource(); src.buffer = buf; src.loop = true;
+  inkFilter = ac.createBiquadFilter(); inkFilter.type = 'bandpass'; inkFilter.frequency.value = 900; inkFilter.Q.value = 1.1;
+  inkGain = ac.createGain(); inkGain.gain.value = 0;
+  src.connect(inkFilter); inkFilter.connect(inkGain); inkGain.connect(ac.destination);
+  src.start();
+}
+function inkSound(level, speed = 0) {
+  if (!ac) return;
+  const t = ac.currentTime;
+  inkGain.gain.setTargetAtTime(level * .22, t, .05);
+  inkFilter.frequency.setTargetAtTime(650 + Math.min(speed, 2.5) * 1100, t, .08);
+}
+function playChime() {
+  if (!ac) return;
+  [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((f, i) => {
+    const t0 = ac.currentTime + i * .06;
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(.11, t0 + .02);
+    g.gain.exponentialRampToValueAtTime(.0001, t0 + 1.3);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t0); o.stop(t0 + 1.4);
+  });
+  inkGain.gain.setTargetAtTime(.12, ac.currentTime, .12);
+  inkGain.gain.setTargetAtTime(0, ac.currentTime + .3, .2);
+}
+function haptics(intensity = .8, ms = 120) {
+  if (!xrSession) return;
+  for (const s of xrSession.inputSources || [])
+    try { s.gamepad?.hapticActuators?.[0]?.pulse(intensity, ms); } catch (e) {}
+}
+
+/* ============================ THREE / WEBXR ============================ */
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, .01, 20);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+if (renderer.xr.setFoveation) renderer.xr.setFoveation(1);
+Object.assign(renderer.domElement.style, { position: 'fixed', top: '0', left: '0', pointerEvents: 'none', zIndex: '50' });
+document.body.appendChild(renderer.domElement);
+
+/* --- Glow-cloud shader: additive blend, colored core/halo, per-particle twinkle, pop reveal --- */
+const CLOUD_VERT = `
+  attribute float aSize;
+  attribute float aSeed;
+  uniform float uTime, uVapor, uReveal;
+  varying float vAlpha, vSeed;
+  void main() {
+    vec3 p = position;
+    float s = aSeed * 6.2831;
+    p.x += sin(uTime * 1.5 + s * 3.0) * 0.0024 + uVapor * sin(s * 7.0) * 0.08;
+    p.z += cos(uTime * 1.1 + s * 5.0) * 0.0024;
+    p.y += cos(uTime * 1.8 + s * 4.0) * 0.002 + uVapor * uVapor * (0.14 + aSeed * 0.3);
+    float r = smoothstep(aSeed * 0.7, aSeed * 0.7 + 0.3, uReveal);
+    float pop = 1.0 + 2.4 * r * (1.0 - r);              // overshoot ripple as particles reveal
+    vAlpha = (1.0 - uVapor) * r;
+    vSeed = aSeed;
+    vec4 mv = modelViewMatrix * vec4(p, 1.0);
+    gl_PointSize = min(aSize * pop * (1.0 + uVapor * 2.2) * (850.0 / -mv.z), 150.0);
+    gl_Position = projectionMatrix * mv;
+  }`;
+const CLOUD_FRAG = `
+  uniform float uTime;
+  uniform vec3 uColA, uColB;
+  varying float vAlpha, vSeed;
+  void main() {
+    float d = length(gl_PointCoord - 0.5);
+    float glow = smoothstep(0.5, 0.05, d);
+    float core = smoothstep(0.22, 0.0, d);
+    float tw = 0.72 + 0.28 * sin(uTime * (2.5 + vSeed * 7.0) + vSeed * 40.0);
+    vec3 col = mix(uColB, uColA, core);
+    float a = glow * vAlpha * tw;
+    if (a < 0.01) discard;
+    gl_FragColor = vec4(col * a, a);
+  }`;
+function makeCloudSystem(max, colA, colB) {
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(max * 3), size = new Float32Array(max), seed = new Float32Array(max);
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1).setUsage(THREE.DynamicDrawUsage));
+  geo.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1).setUsage(THREE.DynamicDrawUsage));
+  geo.setDrawRange(0, 0);
+  const uniforms = {
+    uTime: { value: 0 }, uVapor: { value: 0 }, uReveal: { value: 1 },
+    uColA: { value: new THREE.Color(...colA) }, uColB: { value: new THREE.Color(...colB) },
+  };
+  const mat = new THREE.ShaderMaterial({
+    uniforms, vertexShader: CLOUD_VERT, fragmentShader: CLOUD_FRAG,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+  const points = new THREE.Points(geo, mat);
+  points.frustumCulled = false;
+  scene.add(points);
+  let count = 0;
+  return {
+    uniforms, points,
+    emit(p, worldSize) {
+      if (count >= max) return;
+      pos[count * 3]     = p.x + (Math.random() - .5) * .004;
+      pos[count * 3 + 1] = p.y + (Math.random() - .5) * .004;
+      pos[count * 3 + 2] = p.z + (Math.random() - .5) * .004;
+      size[count] = worldSize;
+      seed[count] = Math.random();
+      count++;
+      geo.setDrawRange(0, count);
+      geo.attributes.position.needsUpdate = true;
+      geo.attributes.aSize.needsUpdate = true;
+      geo.attributes.aSeed.needsUpdate = true;
+    },
+    reset() { count = 0; geo.setDrawRange(0, 0); uniforms.uVapor.value = 0; points.position.set(0, 0, 0); },
+  };
+}
+const ink = makeCloudSystem(24000, [1, 1, 1], [.35, .7, 1]);           // white core / electric cyan halo
+const answerCloud = makeCloudSystem(8000, [1, .97, .88], [1, .62, .18]); // warm white core / molten gold halo
+answerCloud.uniforms.uReveal.value = 0;
+
+const tweens = [];
+function tween(u, to, dur, onDone) { tweens.push({ u, from: u.value, to, dur, t: 0, onDone }); }
+function stepTweens(dt) {
+  for (let i = tweens.length - 1; i >= 0; i--) {
+    const tw = tweens[i];
+    tw.t += dt;
+    const k = Math.min(tw.t / tw.dur, 1);
+    tw.u.value = tw.from + (tw.to - tw.from) * (k * k * (3 - 2 * k));
+    if (k >= 1) { tweens.splice(i, 1); if (tw.onDone) tw.onDone(); }
+  }
+}
+
+/* ============================ XR STATE + CONTROLLERS ============================ */
+let xrStrokes = [], currentStroke = [];
+let isXRDrawing = false, activeController = null, lastPos = null;
+let xrDrawTimeout = null, answerVisible = false;
+let bothControllersTimer = 0;
+const hud = document.getElementById('xr-hud');
+const hudStatus = document.getElementById('xr-status');
+const setHud = (msg) => { hudStatus.textContent = msg; };
+
+function onSelectStart(e) {
+  activeController = e.target;
+  isXRDrawing = true;
+  lastPos = null;
+  currentStroke = [];
+  xrStrokes.push(currentStroke);
+  clearTimeout(xrDrawTimeout);
+  if (answerVisible) { answerCloud.reset(); answerCloud.uniforms.uReveal.value = 0; answerVisible = false; }
+  setHud('✍️ Writing…');
+}
+function onSelectEnd() {
+  if (!isXRDrawing) return;
+  isXRDrawing = false;
+  inkSound(0);
+  clearTimeout(xrDrawTimeout);
+  if (looksLikeEquals()) {                              // "=" written → fire INSTANTLY
+    setHud('⚡');
+    finalizeXR();
+    return;
+  }
+  startXROCR(false);                                    // speculative: OCR runs while user pauses
+  xrDrawTimeout = setTimeout(finalizeXR, 550);
+  setHud('🔮 …');
+}
+function clearXR() {
+  clearTimeout(xrDrawTimeout);
+  isXRDrawing = false;
+  inkSound(0);
+  ink.reset(); answerCloud.reset();
+  answerCloud.uniforms.uReveal.value = 0;
+  xrStrokes = []; ocrJob = null; answerVisible = false;
+  setHud('✍️ Cleared — write something new');
+}
+for (const i of [0, 1]) {
+  const c = renderer.xr.getController(i);
+  c.addEventListener('selectstart', onSelectStart);
+  c.addEventListener('selectend', onSelectEnd);
+  c.addEventListener('squeezestart', clearXR);
+  scene.add(c);
+}
+
+/* ============================ "=" GESTURE DETECTOR ============================ */
+function bboxOf(stroke) {
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  for (const p of stroke) {
+    const c = p.clone().project(camera);
+    const x = c.x * camera.aspect, y = c.y;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  return { minX, maxX, minY, maxY, w: maxX - minX, h: maxY - minY, cy: (minY + maxY) / 2 };
+}
+function looksLikeEquals() {
+  if (xrStrokes.length < 3) return false;
+  const a = bboxOf(xrStrokes[xrStrokes.length - 2]);
+  const b = bboxOf(xrStrokes[xrStrokes.length - 1]);
+  if (a.w < .008 || b.w < .008) return false;
+  if (a.w < a.h * 1.6 || b.w < b.h * 1.6) return false;             // both are horizontal bars
+  const overlap = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+  if (overlap < Math.min(a.w, b.w) * .5) return false;              // stacked on top of each other
+  const gap = Math.abs(a.cy - b.cy);
+  return gap > .004 && gap < Math.max(a.w, b.w) * 1.2;              // close together vertically
+}
+
+/* ============================ SPECULATIVE OCR PIPELINE ============================ */
+let ocrJob = null, ocrBusy = false;
+const keyOf = () => xrStrokes.map(s => s.length).join('|');
+function flattenXR() {
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  let pMinY = 1e9, pMaxY = -1e9, cX = 0, cY = 0, cZ = 0, n = 0;
+  const proj = xrStrokes.map(stroke => stroke.map(p => {
+    cX += p.x; cY += p.y; cZ += p.z; n++;
+    if (p.y < pMinY) pMinY = p.y; if (p.y > pMaxY) pMaxY = p.y;
+    const c = p.clone().project(camera);
+    c.x *= camera.aspect;
+    if (c.x < minX) minX = c.x; if (c.x > maxX) maxX = c.x;
+    if (c.y < minY) minY = c.y; if (c.y > maxY) maxY = c.y;
+    return c;
+  }));
+  if (!n) return null;
+  const w = Math.max(maxX - minX, .001), h = Math.max(maxY - minY, .001);
+  const H = 110, pad = 40, scale = H / h;                            // small canvas = fast OCR
+  const cw = Math.min(Math.max(w * scale + pad * 2, 100), 1400), ch = H + pad * 2;
+  const cv = document.createElement('canvas');
+  cv.width = cw; cv.height = ch;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch);
+  g.strokeStyle = '#000'; g.lineWidth = 5; g.lineCap = g.lineJoin = 'round';
+  const X = c => pad + (c.x - minX) * scale, Y = c => pad + (maxY - c.y) * scale;
+  for (const s of proj) {
+    if (!s.length) continue;
+    g.beginPath();
+    g.moveTo(X(s[0]), Y(s[0]));
+    if (s.length < 3) { for (const c of s) g.lineTo(X(c) + .1, Y(c)); }
+    else {                                                           // smoothed strokes read better
+      for (let i = 1; i < s.length - 1; i++) {
+        const x = X(s[i]), y = Y(s[i]);
+        g.quadraticCurveTo(x, y, (x + X(s[i + 1])) / 2, (y + Y(s[i + 1])) / 2);
+      }
+      g.lineTo(X(s[s.length - 1]), Y(s[s.length - 1]));
+    }
+    g.stroke();
+  }
+  const camM = new THREE.Matrix4().extractRotation(camera.matrixWorld);
+  const camRight = new THREE.Vector3(1, 0, 0).applyMatrix4(camM).normalize();
+  return { canvas: cv, meta: { center: new THREE.Vector3(cX / n, cY / n, cZ / n), physH: Math.max(pMaxY - pMinY, .01), camRight } };
+}
+function startXROCR(force) {
+  if (!window.isWorkerReady || !xrStrokes.length) return null;
+  const key = keyOf();
+  if (ocrJob && ocrJob.key === key) return ocrJob;                   // result already cooking/cached
+  if (ocrBusy && !force) return ocrJob;                              // don't pile up speculative jobs
+  const flat = flattenXR();
+  if (!flat) return null;
+  ocrBusy = true;
+  const job = { key, meta: flat.meta };
+  job.promise = window.tesseractWorker.recognize(flat.canvas)
+    .then(r => r.data.text.trim()).catch(() => '')
+    .finally(() => { ocrBusy = false; });
+  ocrJob = job;
+  return job;
+}
+async function finalizeXR() {
+  clearTimeout(xrDrawTimeout);
+  if (isXRDrawing || !xrStrokes.length || !window.isWorkerReady) return;
+  const job = startXROCR(true);
+  if (!job) return;
+  const text = await job.promise;                                    // usually already resolved → instant
+  if (isXRDrawing || job.key !== keyOf()) return;                    // user kept writing — discard
+  const answer = window.calculateMath(text);
+  if (answer !== null) triggerXRMagic(answer, job.meta);
+  else setHud(text ? `🤔 I read "${text}" — keep going` : '🤔 Keep writing…');
+}
+
+/* ============================ THE MAGIC ============================ */
+function triggerXRMagic(answer, meta) {
+  setHud('✨ BAM!');
+  playChime();
+  haptics(1, 150);
+  tween(ink.uniforms.uVapor, 1, .7, () => ink.reset());
+  xrStrokes = []; ocrJob = null;
+  const tc = document.createElement('canvas');
+  tc.width = 768; tc.height = 320;
+  const tx = tc.getContext('2d');
+  tx.font = '700 220px Caveat';
+  tx.fillStyle = '#fff'; tx.textAlign = 'center'; tx.textBaseline = 'middle';
+  tx.fillText(String(answer), 384, 160);
+  const img = tx.getImageData(0, 0, 768, 320).data;
+  const worldH = Math.max(meta.physH * 1.15, .04);
+  const worldW = worldH * (768 / 320);
+  const right = meta.camRight || new THREE.Vector3(1, 0, 0);
+  const fwd = new THREE.Vector3().crossVectors(right, new THREE.Vector3(0, 1, 0)).normalize();
+  const basePuff = worldH * .05;
+  for (let y = 0; y < 320; y += 4) {
+    for (let x = 0; x < 768; x += 4) {
+      if (img[(y * 768 + x) * 4 + 3] > 100) {
+        const p = meta.center.clone()
+          .add(right.clone().multiplyScalar((x / 768 - .5) * worldW))
+          .add(new THREE.Vector3(0, (0.5 - y / 320) * worldH, 0))
+          .add(fwd.clone().multiplyScalar((Math.random() - .5) * worldH * .08));
+        answerCloud.emit(p, basePuff + Math.random() * basePuff * 1.2);
+      }
+    }
+  }
+  answerCloud.uniforms.uReveal.value = 0;
+  setTimeout(() => tween(answerCloud.uniforms.uReveal, 1, .7), 120); // near-instant golden reveal
+  answerVisible = true;
+}
+
+/* ============================ RENDER LOOP ============================ */
+const clock = new THREE.Clock();
+const _pos = new THREE.Vector3(), _p0 = new THREE.Vector3(), _p1 = new THREE.Vector3();
+renderer.setAnimationLoop(() => {
+  const dt = clock.getDelta(), time = clock.elapsedTime;
+  ink.uniforms.uTime.value = time;
+  answerCloud.uniforms.uTime.value = time;
+  stepTweens(dt);
+
+  // Hold both controllers together for 3s to clear
+  if (xrSession && renderer.xr.isPresenting) {
+    _p0.setFromMatrixPosition(renderer.xr.getController(0).matrixWorld);
+    _p1.setFromMatrixPosition(renderer.xr.getController(1).matrixWorld);
+    if (_p0.lengthSq() > .001 && _p1.lengthSq() > .001) {
+      if (_p0.distanceTo(_p1) < .15) {
+        if (bothControllersTimer >= 0) {
+          bothControllersTimer += dt;
+          if (bothControllersTimer > 3) {
+            clearXR(); setHud('🧹 Scene Cleared!');
+            bothControllersTimer = -2;
+          } else {
+            const msg = `🧹 Keep holding to clear (${Math.ceil(3 - bothControllersTimer)}s)`;
+            if (hudStatus.textContent !== msg) setHud(msg);
+          }
+        }
+      } else {
+        if (bothControllersTimer > 0) setHud('✍️ Write math in the air — finish with = for instant magic');
+        if (bothControllersTimer > -1) bothControllersTimer = 0;
+      }
+    }
+  }
+  if (bothControllersTimer < 0) { bothControllersTimer += dt; if (bothControllersTimer > 0) bothControllersTimer = 0; }
+
+  if (isXRDrawing && activeController) {
+    _pos.setFromMatrixPosition(activeController.matrixWorld);
+    if (lastPos) {
+      const dist = _pos.distanceTo(lastPos);
+      const speed = dt > 0 ? dist / dt : 0;
+      inkSound(Math.min(speed * 2.5, 1), speed);
+      const steps = Math.max(1, Math.min(20, Math.floor(dist / .0035)));
+      for (let s = 1; s <= steps; s++) {
+        const p = lastPos.clone().lerp(_pos, s / steps);
+        ink.emit(p, .012 + Math.random() * .014);
+        ink.emit(p, .02 + Math.random() * .018);
+      }
+      currentStroke.push(_pos.clone());
+      lastPos.copy(_pos);
+    } else {
+      lastPos = _pos.clone();
+      currentStroke.push(_pos.clone());
+      ink.emit(_pos, .016);
+    }
+  }
+  if (answerVisible) answerCloud.points.position.y += dt * .004;
+  renderer.render(scene, camera);
+});
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+/* ============================ AR BUTTON + SESSION ============================ */
+const xrBtn = document.getElementById('xr-btn');
+let xrSession = null;
+if (navigator.xr) {
+  navigator.xr.isSessionSupported('immersive-ar').then((ok) => {
+    xrBtn.disabled = !ok;
+    xrBtn.textContent = ok ? 'Enter AR' : 'AR not supported';
+  }).catch(() => { xrBtn.textContent = 'AR not supported'; });
+} else {
+  xrBtn.textContent = 'WebXR unavailable';
+}
+xrBtn.addEventListener('click', async () => {
+  initAudio();
+  if (ac && ac.state === 'suspended') ac.resume();
+  if (xrSession) { xrSession.end(); return; }
+  try {
+    xrSession = await navigator.xr.requestSession('immersive-ar', {
+      optionalFeatures: ['local-floor', 'hand-tracking', 'dom-overlay'],
+      domOverlay: { root: hud },
+    });
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(xrSession);
+    hud.classList.add('active');
+    xrBtn.textContent = 'Exit AR';
+    setHud('✍️ Write math in the air — finish with = for instant magic');
+    xrSession.addEventListener('end', () => {
+      xrSession = null;
+      hud.classList.remove('active');
+      xrBtn.textContent = 'Enter AR';
+      clearXR();
+    });
+  } catch (err) {
+    console.error('Failed to start AR session', err);
+    xrBtn.textContent = 'AR failed — tap to retry';
+  }
+});
+</script>
+</body>
+</html>
