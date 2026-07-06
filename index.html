@@ -259,41 +259,38 @@ if (renderer.xr.setFoveation) renderer.xr.setFoveation(1);
 Object.assign(renderer.domElement.style, { position: 'fixed', top: '0', left: '0', pointerEvents: 'none', zIndex: '50' });
 document.body.appendChild(renderer.domElement);
 
-/* --- Glow-cloud shader: additive blend, colored core/halo, per-particle twinkle, pop reveal --- */
+/* --- Realistic minimalist cloud shader: soft white puffs, gently shaded underside, calm drift --- */
 const CLOUD_VERT = `
   attribute float aSize;
   attribute float aSeed;
   uniform float uTime, uVapor, uReveal;
-  varying float vAlpha, vSeed;
+  varying float vAlpha;
   void main() {
     vec3 p = position;
     float s = aSeed * 6.2831;
-    p.x += sin(uTime * 1.5 + s * 3.0) * 0.0024 + uVapor * sin(s * 7.0) * 0.08;
-    p.z += cos(uTime * 1.1 + s * 5.0) * 0.0024;
-    p.y += cos(uTime * 1.8 + s * 4.0) * 0.002 + uVapor * uVapor * (0.14 + aSeed * 0.3);
+    p.x += sin(uTime * 1.2 + s * 3.0) * 0.0022 + uVapor * sin(s * 7.0) * 0.07;
+    p.z += cos(uTime * 0.9 + s * 5.0) * 0.0022;
+    p.y += cos(uTime * 1.5 + s * 4.0) * 0.0018 + uVapor * uVapor * (0.13 + aSeed * 0.28);
     float r = smoothstep(aSeed * 0.7, aSeed * 0.7 + 0.3, uReveal);
-    float pop = 1.0 + 2.4 * r * (1.0 - r);              // overshoot ripple as particles reveal
+    float pop = 1.0 + 0.9 * r * (1.0 - r);               // gentle swell as each puff appears
     vAlpha = (1.0 - uVapor) * r;
-    vSeed = aSeed;
     vec4 mv = modelViewMatrix * vec4(p, 1.0);
-    gl_PointSize = min(aSize * pop * (1.0 + uVapor * 2.2) * (850.0 / -mv.z), 150.0);
+    gl_PointSize = min(aSize * pop * (1.0 + uVapor * 1.8) * (820.0 / -mv.z), 150.0);
     gl_Position = projectionMatrix * mv;
   }`;
 const CLOUD_FRAG = `
-  uniform float uTime;
-  uniform vec3 uColA, uColB;
-  varying float vAlpha, vSeed;
+  uniform vec3 uTint;
+  varying float vAlpha;
   void main() {
-    float d = length(gl_PointCoord - 0.5);
-    float glow = smoothstep(0.5, 0.05, d);
-    float core = smoothstep(0.22, 0.0, d);
-    float tw = 0.72 + 0.28 * sin(uTime * (2.5 + vSeed * 7.0) + vSeed * 40.0);
-    vec3 col = mix(uColB, uColA, core);
-    float a = glow * vAlpha * tw;
+    vec2 q = gl_PointCoord - 0.5;
+    float d = length(q);
+    float a = smoothstep(0.5, 0.08, d) * vAlpha * 0.58;
     if (a < 0.01) discard;
-    gl_FragColor = vec4(col * a, a);
+    float under = clamp(smoothstep(-0.1, 0.45, q.y) * (0.5 + d * 0.6), 0.0, 1.0);
+    vec3 col = mix(vec3(1.0), uTint, under * 0.3);       // faint volumetric shadow at the base
+    gl_FragColor = vec4(col, a);
   }`;
-function makeCloudSystem(max, colA, colB) {
+function makeCloudSystem(max, tint) {
   const geo = new THREE.BufferGeometry();
   const pos = new Float32Array(max * 3), size = new Float32Array(max), seed = new Float32Array(max);
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
@@ -302,11 +299,11 @@ function makeCloudSystem(max, colA, colB) {
   geo.setDrawRange(0, 0);
   const uniforms = {
     uTime: { value: 0 }, uVapor: { value: 0 }, uReveal: { value: 1 },
-    uColA: { value: new THREE.Color(...colA) }, uColB: { value: new THREE.Color(...colB) },
+    uTint: { value: new THREE.Color(...tint) },
   };
   const mat = new THREE.ShaderMaterial({
     uniforms, vertexShader: CLOUD_VERT, fragmentShader: CLOUD_FRAG,
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    transparent: true, depthWrite: false,
   });
   const points = new THREE.Points(geo, mat);
   points.frustumCulled = false;
@@ -330,8 +327,8 @@ function makeCloudSystem(max, colA, colB) {
     reset() { count = 0; geo.setDrawRange(0, 0); uniforms.uVapor.value = 0; points.position.set(0, 0, 0); },
   };
 }
-const ink = makeCloudSystem(24000, [1, 1, 1], [.35, .7, 1]);           // white core / electric cyan halo
-const answerCloud = makeCloudSystem(8000, [1, .97, .88], [1, .62, .18]); // warm white core / molten gold halo
+const ink = makeCloudSystem(24000, [.66, .71, .8]);        // cool gray-blue underside, like a fair-weather cloud
+const answerCloud = makeCloudSystem(8000, [.78, .7, .62]); // barely warmer base — late-afternoon light
 answerCloud.uniforms.uReveal.value = 0;
 
 const tweens = [];
@@ -422,6 +419,34 @@ function looksLikeEquals() {
 /* ============================ SPECULATIVE OCR PIPELINE ============================ */
 let ocrJob = null, ocrBusy = false;
 const keyOf = () => xrStrokes.map(s => s.length).join('|');
+
+// Straight-bar idealization: a stroke that is clearly a straight horizontal/vertical bar
+// (the limbs of +, =, -, 1) is redrawn as a perfect line. Digits/curves pass through untouched.
+function drawStroke(g, pts) {
+  if (pts.length === 1) {
+    g.beginPath(); g.arc(pts[0].x, pts[0].y, 2, 0, 6.2832); g.fill();
+    return;
+  }
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, len = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+    if (i) len += Math.hypot(p.x - pts[i - 1].x, p.y - pts[i - 1].y);
+  }
+  const w = maxX - minX, h = maxY - minY, major = Math.max(w, h);
+  if (major > 8 && (w > h * 2.2 || h > w * 2.2) && len < major * 1.45) {
+    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+    g.beginPath();
+    if (w > h) { g.moveTo(minX, cy); g.lineTo(maxX, cy); }
+    else       { g.moveTo(cx, minY); g.lineTo(cx, maxY); }
+    g.stroke();
+    return;
+  }
+  g.beginPath();
+  pts.forEach((p, i) => i === 0 ? g.moveTo(p.x, p.y) : g.lineTo(p.x, p.y));
+  g.stroke();
+}
 function flattenXR() {
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
   let pMinY = 1e9, pMaxY = -1e9, cX = 0, cY = 0, cZ = 0, n = 0;
@@ -436,27 +461,18 @@ function flattenXR() {
   }));
   if (!n) return null;
   const w = Math.max(maxX - minX, .001), h = Math.max(maxY - minY, .001);
-  const H = 110, pad = 40, scale = H / h;                            // small canvas = fast OCR
-  const cw = Math.min(Math.max(w * scale + pad * 2, 100), 1400), ch = H + pad * 2;
+  // High resolution, thin line — keeps + crisp so it can't bleed into a 4
+  const H = 150, pad = 60, scale = H / h;
+  const cw = Math.min(Math.max(w * scale + pad * 2, 100), 1800), ch = H + pad * 2;
   const cv = document.createElement('canvas');
   cv.width = cw; cv.height = ch;
   const g = cv.getContext('2d');
   g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch);
-  g.strokeStyle = '#000'; g.lineWidth = 5; g.lineCap = g.lineJoin = 'round';
+  g.strokeStyle = g.fillStyle = '#000'; g.lineWidth = 4; g.lineCap = g.lineJoin = 'round';
   const X = c => pad + (c.x - minX) * scale, Y = c => pad + (maxY - c.y) * scale;
   for (const s of proj) {
     if (!s.length) continue;
-    g.beginPath();
-    g.moveTo(X(s[0]), Y(s[0]));
-    if (s.length < 3) { for (const c of s) g.lineTo(X(c) + .1, Y(c)); }
-    else {                                                           // smoothed strokes read better
-      for (let i = 1; i < s.length - 1; i++) {
-        const x = X(s[i]), y = Y(s[i]);
-        g.quadraticCurveTo(x, y, (x + X(s[i + 1])) / 2, (y + Y(s[i + 1])) / 2);
-      }
-      g.lineTo(X(s[s.length - 1]), Y(s[s.length - 1]));
-    }
-    g.stroke();
+    drawStroke(g, s.map(c => ({ x: X(c), y: Y(c) })));
   }
   const camM = new THREE.Matrix4().extractRotation(camera.matrixWorld);
   const camRight = new THREE.Vector3(1, 0, 0).applyMatrix4(camM).normalize();
@@ -491,7 +507,7 @@ async function finalizeXR() {
 
 /* ============================ THE MAGIC ============================ */
 function triggerXRMagic(answer, meta) {
-  setHud('✨ BAM!');
+  setHud('✨ Presto!');
   playChime();
   haptics(1, 150);
   tween(ink.uniforms.uVapor, 1, .7, () => ink.reset());
@@ -520,7 +536,7 @@ function triggerXRMagic(answer, meta) {
     }
   }
   answerCloud.uniforms.uReveal.value = 0;
-  setTimeout(() => tween(answerCloud.uniforms.uReveal, 1, .7), 120); // near-instant golden reveal
+  setTimeout(() => tween(answerCloud.uniforms.uReveal, 1, .8), 120); // fast, serene reveal
   answerVisible = true;
 }
 
